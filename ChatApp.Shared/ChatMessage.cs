@@ -11,7 +11,18 @@ namespace ChatApp.Shared
         Private,   // özel mesaj (tek kişiye)
         System,    // sunucu bildirimi ("Ali katıldı" vb.)
         UserList,  // sunucu → istemci: çevrimiçi kullanıcı listesi
-        Error      // sunucu → istemci: hata bildirimi
+        Error,     // sunucu → istemci: hata bildirimi
+        Typing     // "yazıyor..." bildirimi (istemci → sunucu → diğer istemciler)
+    }
+
+    /// <summary>Sunucu ve istemcinin ortak kullandığı sınırlar.</summary>
+    public static class ChatLimits
+    {
+        public const int MaxMessageLength = 500;
+        public const int MaxUserNameLength = 20;
+        public const int HistorySize = 50;          // sunucuda tutulan son mesaj sayısı
+        public const int FloodMessageCount = 6;     // bu kadar mesaj...
+        public const double FloodWindowSeconds = 4; // ...bu kadar saniyede gönderilirse yavaşlatılır
     }
 
     /// <summary>
@@ -32,20 +43,46 @@ namespace ChatApp.Shared
         public List<string> Users { get; set; } = new();
         public DateTime Timestamp { get; set; } = DateTime.Now;
 
+        /// <summary>true ise mesaj, yeni katılan kullanıcıya gönderilen sohbet geçmişinden gelir.</summary>
+        public bool IsHistory { get; set; }
+
         public string ToJson() => JsonSerializer.Serialize(this, JsonOptions);
 
-        /// <summary>JSON satırını mesaja çevirir. Bozuk veri gelirse null döner (uygulama çökmez).</summary>
+        /// <summary>
+        /// JSON satırını mesaja çevirir. Bozuk veri gelirse null döner (uygulama çökmez).
+        /// Eksik (null) alanlar boş değerle doldurulur; böylece karşı taraf kötü niyetli olsa bile
+        /// NullReferenceException oluşmaz.
+        /// </summary>
         public static ChatMessage? FromJson(string json)
         {
             try
             {
-                return JsonSerializer.Deserialize<ChatMessage>(json, JsonOptions);
+                ChatMessage? message = JsonSerializer.Deserialize<ChatMessage>(json, JsonOptions);
+                if (message == null || !Enum.IsDefined(message.Type)) return null;
+
+                message.From ??= "";
+                message.To ??= "";
+                message.Text ??= "";
+                message.Users ??= new List<string>();
+                message.Users.RemoveAll(u => u == null);
+                return message;
             }
             catch (JsonException)
             {
                 return null;
             }
         }
+
+        /// <summary>Geçmişten gönderilecek kopyası (orijinal değişmesin).</summary>
+        public ChatMessage AsHistory() => new()
+        {
+            Type = Type,
+            From = From,
+            To = To,
+            Text = Text,
+            Timestamp = Timestamp,
+            IsHistory = true
+        };
 
         // ---------- Kolay oluşturma metotları (factory) ----------
 
@@ -66,5 +103,8 @@ namespace ChatApp.Shared
 
         public static ChatMessage ErrorNotice(string text) =>
             new() { Type = MessageType.Error, From = "Sunucu", Text = text };
+
+        public static ChatMessage Typing(string from) =>
+            new() { Type = MessageType.Typing, From = from };
     }
 }

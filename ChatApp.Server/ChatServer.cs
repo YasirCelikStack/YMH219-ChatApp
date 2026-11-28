@@ -11,17 +11,24 @@ namespace ChatApp.Server
     /// </summary>
     public sealed class ChatServer
     {
-        private const int MaxUserNameLength = 20;
+        // Sunucunun kendisi için ayrılmış adlar: kimse bu adlarla katılamaz
+        private static readonly string[] ReservedNames = { "Sunucu", "Herkes", "Server" };
 
         private TcpListener? _listener;
         private CancellationTokenSource? _cts;
 
         // Kullanıcı adı → oturum. Büyük/küçük harf farkı yok sayılır ("ali" ile "Ali" aynı kişi).
         private readonly Dictionary<string, ClientSession> _clients = new(StringComparer.OrdinalIgnoreCase);
+        private readonly Queue<ChatMessage> _history = new(); // son herkese açık mesajlar
         private readonly object _sync = new();
+        private int _totalMessages;
 
         public bool IsRunning => _listener != null;
         public int Port { get; private set; }
+        public DateTime StartedAt { get; private set; }
+
+        /// <summary>Sunucu açıldığından beri dağıtılan sohbet mesajı sayısı.</summary>
+        public int TotalMessages => Volatile.Read(ref _totalMessages);
 
         /// <summary>Sunucu günlüğüne yazılacak bir olay oldu.</summary>
         public event Action<string>? Log;
@@ -45,6 +52,9 @@ namespace ChatApp.Server
             _listener = listener;
             _cts = new CancellationTokenSource();
             Port = port;
+            StartedAt = DateTime.Now;
+            _totalMessages = 0;
+            lock (_sync) _history.Clear();
 
             CancellationToken token = _cts.Token;
             _ = Task.Run(() => AcceptLoopAsync(listener, token));
@@ -76,6 +86,36 @@ namespace ChatApp.Server
 
             Log?.Invoke("Sunucu durduruldu.");
             ClientsChanged?.Invoke();
+        }
+
+        // ---------- Yönetici komutları (sunucu penceresinden) ----------
+
+        /// <summary>Herkese "Duyuru" olarak sistem mesajı gönderir.</summary>
+        public async Task AnnounceAsync(string text)
+        {
+            text = text.Trim();
+            if (!IsRunning || text.Length == 0) return;
+
+            if (text.Length > ChatLimits.MaxMessageLength) text = text[..ChatLimits.MaxMessageLength];
+            Log?.Invoke($"Duyuru: {text}");
+            await BroadcastAsync(ChatMessage.SystemNotice($"📢 Duyuru: {text}"));
+        }
+
+        /// <summary>Kullanıcıyı sohbetten çıkarır. Bulunamazsa false döner.</summary>
+        public async Task<bool> KickAsync(string userName)
+        {
+            ClientSession? session;
+            lock (_sync) _clients.TryGetValue(userName, out session);
+            if (session == null) return false;
+
+            await SafeSendAsync(session, ChatMessage.ErrorNotice("Sunucu yöneticisi tarafından sohbetten çıkarıldınız."));
+            Log?.Invoke($"{session.UserName} sunucudan çıkarıldı.");
+            await BroadcastAsync(ChatMessage.SystemNotice($"{session.UserName} sunucudan çıkarıldı."), except: session);
+
+            // Soketi kapat: o istemcinin döngüsü biter, listeden çıkarılır ve kullanıcı listesi güncellenir
+            session.Kicked = true;
+            session.Dispose();
+            return true;
         }
 
         // ---------- Bağlantı kabul ----------
@@ -117,10 +157,13 @@ namespace ChatApp.Server
                 ChatMessage? first = await session.Connection.ReceiveAsync(token);
                 string name = first?.From.Trim() ?? "";
 
-                if (first == null || first.Type != MessageType.Join || name.Length == 0 || name.Length > MaxUserNameLength)
+                string? nameError = first == null || first.Type != MessageType.Join
+                    ? "Geçersiz bağlantı isteği."
+                    : ValidateUserName(name);
+
+                if (nameError != null)
                 {
-                    await session.Connection.SendAsync(
-                        ChatMessage.ErrorNotice($"Geçersiz kullanıcı adı (1-{MaxUserNameLength} karakter olmalı)."), token);
+                    await session.Connection.SendAsync(ChatMessage.ErrorNotice(nameError), token);
                     return;
                 }
 
@@ -143,10 +186,13 @@ namespace ChatApp.Server
 
                 Log?.Invoke($"{name} bağlandı ({session.EndPoint})");
                 ClientsChanged?.Invoke();
+
+                // 2) Yeni gelene sohbet geçmişini gönder, sonra herkese haber ver
+                await SendHistoryAsync(session);
                 await BroadcastAsync(ChatMessage.SystemNotice($"{name} sohbete katıldı."));
                 await BroadcastUserListAsync();
 
-                // 2) Bağlantı açık olduğu sürece mesajları dinle
+                // 3) Bağlantı açık olduğu sürece mesajları dinle
                 while (!token.IsCancellationRequested)
                 {
                     ChatMessage? message = await session.Connection.ReceiveAsync(token);
@@ -157,20 +203,29 @@ namespace ChatApp.Server
             }
             catch (Exception ex) when (ex is IOException or SocketException or OperationCanceledException or ObjectDisposedException)
             {
-                // Bağlantı koptu veya sunucu durduruldu: normal bir durum, aşağıda temizlenir.
+                // Bağlantı koptu, kullanıcı atıldı veya sunucu durduruldu: normal bir durum, aşağıda temizlenir.
             }
             finally
             {
                 if (registered)
                 {
                     bool removed;
-                    lock (_sync) removed = _clients.Remove(session.UserName);
+                    lock (_sync)
+                    {
+                        // Sadece bu oturum hâlâ kayıtlıysa sil (aynı adla yeniden bağlanan yeni oturumu silme)
+                        removed = _clients.TryGetValue(session.UserName, out ClientSession? current)
+                                  && current == session
+                                  && _clients.Remove(session.UserName);
+                    }
 
                     if (removed) // sunucu durdurulurken zaten temizlendiyse tekrar bildirme
                     {
-                        Log?.Invoke($"{session.UserName} ayrıldı.");
                         ClientsChanged?.Invoke();
-                        await BroadcastAsync(ChatMessage.SystemNotice($"{session.UserName} sohbetten ayrıldı."));
+                        if (!session.Kicked)
+                        {
+                            Log?.Invoke($"{session.UserName} ayrıldı.");
+                            await BroadcastAsync(ChatMessage.SystemNotice($"{session.UserName} sohbetten ayrıldı."));
+                        }
                         await BroadcastUserListAsync();
                     }
                 }
@@ -179,17 +234,56 @@ namespace ChatApp.Server
             }
         }
 
+        /// <summary>Kullanıcı adı kurallarını kontrol eder. Geçerliyse null, değilse hata metni döner.</summary>
+        private static string? ValidateUserName(string name)
+        {
+            if (name.Length == 0 || name.Length > ChatLimits.MaxUserNameLength)
+                return $"Kullanıcı adı 1-{ChatLimits.MaxUserNameLength} karakter olmalı.";
+
+            if (name.Any(char.IsControl))
+                return "Kullanıcı adında geçersiz karakter var.";
+
+            if (ReservedNames.Any(r => string.Equals(r, name, StringComparison.OrdinalIgnoreCase)))
+                return $"'{name}' adı sistem tarafından kullanılıyor, başka bir ad seçin.";
+
+            return null;
+        }
+
         private async Task HandleMessageAsync(ClientSession sender, ChatMessage message)
         {
+            // "Yazıyor..." bildirimi: metin içermez, sadece diğerlerine iletilir
+            if (message.Type == MessageType.Typing)
+            {
+                await BroadcastAsync(ChatMessage.Typing(sender.UserName), except: sender);
+                return;
+            }
+
+            if (message.Type is not (MessageType.Chat or MessageType.Private)) return; // istemci başka tür gönderemez
+
             string text = message.Text.Trim();
             if (text.Length == 0) return;
+
+            if (text.Length > ChatLimits.MaxMessageLength)
+            {
+                await SafeSendAsync(sender, ChatMessage.ErrorNotice($"Mesaj en fazla {ChatLimits.MaxMessageLength} karakter olabilir."));
+                return;
+            }
+
+            if (!sender.TryRegisterMessage(DateTime.Now))
+            {
+                await SafeSendAsync(sender, ChatMessage.ErrorNotice("Çok hızlı mesaj gönderiyorsunuz, birkaç saniye bekleyin."));
+                return;
+            }
 
             switch (message.Type)
             {
                 case MessageType.Chat:
                     // Gönderen adını ve zamanı sunucu belirler: kimse başkası adına yazamaz.
+                    var chat = ChatMessage.Chat(sender.UserName, text);
+                    AddToHistory(chat);
+                    Interlocked.Increment(ref _totalMessages);
                     Log?.Invoke($"{sender.UserName}: {text}");
-                    await BroadcastAsync(ChatMessage.Chat(sender.UserName, text));
+                    await BroadcastAsync(chat);
                     break;
 
                 case MessageType.Private:
@@ -203,22 +297,52 @@ namespace ChatApp.Server
                     }
 
                     var privateMessage = ChatMessage.Private(sender.UserName, target.UserName, text);
+                    Interlocked.Increment(ref _totalMessages);
                     await SafeSendAsync(target, privateMessage);
                     if (target != sender) await SafeSendAsync(sender, privateMessage); // gönderen de kendi mesajını görsün
 
-                    // Gizlilik: özel mesajın içeriği sunucu günlüğüne yazılmaz
+                    // Gizlilik: özel mesajın içeriği sunucu günlüğüne yazılmaz ve geçmişe eklenmez
                     Log?.Invoke($"{sender.UserName} → {target.UserName} (özel mesaj)");
                     break;
             }
         }
 
+        // ---------- Sohbet geçmişi ----------
+
+        private void AddToHistory(ChatMessage message)
+        {
+            lock (_sync)
+            {
+                _history.Enqueue(message);
+                while (_history.Count > ChatLimits.HistorySize) _history.Dequeue();
+            }
+        }
+
+        private async Task SendHistoryAsync(ClientSession session)
+        {
+            List<ChatMessage> history;
+            lock (_sync) history = _history.Select(m => m.AsHistory()).ToList();
+
+            if (history.Count == 0) return;
+
+            foreach (ChatMessage message in history)
+            {
+                await SafeSendAsync(session, message);
+            }
+            // Geçmişin bittiğini bildiren not da "geçmiş" olarak işaretlenir:
+            // yeniden bağlanan istemci zaten gördüğü mesajları ve bu notu tekrar göstermez.
+            ChatMessage endNotice = ChatMessage.SystemNotice($"Yukarıda sohbetin son {history.Count} mesajı var.");
+            endNotice.IsHistory = true;
+            await SafeSendAsync(session, endNotice);
+        }
+
         // ---------- Gönderme yardımcıları ----------
 
-        private async Task BroadcastAsync(ChatMessage message)
+        private async Task BroadcastAsync(ChatMessage message, ClientSession? except = null)
         {
             foreach (ClientSession client in GetClients())
             {
-                await SafeSendAsync(client, message);
+                if (client != except) await SafeSendAsync(client, message);
             }
         }
 

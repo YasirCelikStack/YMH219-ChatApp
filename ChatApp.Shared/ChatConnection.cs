@@ -18,6 +18,9 @@ namespace ChatApp.Shared
         private readonly SemaphoreSlim _writeLock = new(1, 1);
         private bool _disposed;
 
+        /// <summary>Bundan uzun satırlar (bozuk veya kötü niyetli veri) yok sayılır.</summary>
+        private const int MaxLineLength = 16 * 1024;
+
         /// <summary>Karşı tarafın adresi (ör. 127.0.0.1:52344).</summary>
         public string RemoteEndPoint { get; }
 
@@ -56,7 +59,7 @@ namespace ChatApp.Shared
             {
                 string? line = await _reader.ReadLineAsync(cancellationToken);
                 if (line == null) return null;          // bağlantı kapandı
-                if (line.Length == 0) continue;
+                if (line.Length == 0 || line.Length > MaxLineLength) continue;
 
                 ChatMessage? message = ChatMessage.FromJson(line);
                 if (message != null) return message;
