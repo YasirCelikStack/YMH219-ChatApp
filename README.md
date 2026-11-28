@@ -20,11 +20,13 @@ YMH219-ChatApp.slnx
 │   ├── ChatMessage.cs     → mesaj modeli + MessageType + JSON dönüşümü
 │   └── ChatConnection.cs  → TCP bağlantısı üzerinden mesaj gönder/al
 ├── ChatApp.Server   (Windows Forms)
-│   ├── ChatServer.cs      → bağlantı kabul, mesaj dağıtma, kullanıcı listesi
-│   ├── ClientSession.cs   → bağlı tek istemcinin bilgileri
-│   └── ServerForm.cs      → sunucu arayüzü
+│   ├── ChatServer.cs      → bağlantı kabul, mesaj dağıtma, geçmiş, doğrulama, atma, duyuru
+│   ├── ClientSession.cs   → bağlı tek istemcinin bilgileri + flood kontrolü
+│   └── ServerForm.cs      → sunucu arayüzü (istatistik kartları, istemci listesi, renkli günlük)
 └── ChatApp.Client   (Windows Forms)
-    ├── ChatClient.cs      → bağlan, gönder, dinle, bağlantıyı kes
+    ├── ChatClient.cs      → bağlan, gönder, dinle, otomatik yeniden bağlanma
+    ├── ChatView.cs        → ChatTheme, ChatItem, BubbleRenderer, MessageView, UserListView
+    ├── ClientSettings.cs  → son bağlantı bilgileri ve tema (istemci.json)
     └── ClientForm.cs      → istemci arayüzü
 ```
 
@@ -48,6 +50,24 @@ YMH219-ChatApp.slnx
 - Birden fazla istemci aynı odada
 - **Özel mesaj** (Alıcı listesinden kişi seç veya kullanıcıya çift tıkla)
 - **Mesaj geçmişini .txt dosyasına kaydetme**
+
+**Modern arayüz ve ek özellikler**
+- 💬 **Mesaj balonları** (WhatsApp tarzı): kendi mesajların sağda mavi, diğerleri solda; renkli **avatar** ve isim,
+  art arda gelen mesajlar gruplanır, özel mesajlar mor ve 🔒 etiketli, bildirimler ortada küçük etiket
+- ✍️ **"Yazıyor..." göstergesi**: hem mesaj alanının altında hem kullanıcı listesinde
+- 🔄 **Otomatik yeniden bağlanma**: bağlantı koparsa 3 sn arayla 5 kez dener (sunucu yeniden açılınca kendiliğinden bağlanır)
+- 📜 **Sohbet geçmişi**: sunucu son 50 mesajı tutar, yeni katılan kullanıcı önceki konuşmayı görür (yeniden bağlanınca tekrar eklenmez)
+- 😊 **Emoji seçici**, 🌙 **koyu / açık tema**, sağ tık ile **mesajı kopyalama**
+- 🔔 Pencere arka plandayken gelen mesajlarda başlıkta **okunmamış sayısı** ve görev çubuğunda **yanıp sönme**
+- Son sunucu adresi, port, kullanıcı adı ve tema **hatırlanır**
+
+**Sunucu yönetimi ve güvenlik**
+- 📊 İstatistik kartları: bağlı kullanıcı, dağıtılan mesaj, çalışma süresi
+- 🚫 Sağ tık ile kullanıcıyı **sohbetten çıkarma** (atılan istemci yeniden bağlanmaya çalışmaz)
+- 📢 Herkese **duyuru** gönderme
+- 🛡️ **Doğrulama**: mesaj en fazla 500 karakter; 4 saniyede 6'dan fazla mesaja **flood koruması**;
+  "Sunucu", "Herkes" gibi ayrılmış adlar ve kontrol karakterleri reddedilir; eksik/bozuk JSON alanları sunucuyu düşürmez
+- Renkli olay günlüğü (bağlanma yeşil, ayrılma turuncu, atma kırmızı, duyuru mavi)
 
 ## Kurulum ve Çalıştırma
 1. Depoyu klonlayın:
@@ -74,13 +94,24 @@ Her mesaj tek satırlık bir JSON nesnesidir, satır sonu (`\n`) mesajın bitti�
 İstemcinin ilk mesajı `Join` olmalıdır. Gönderen adı ve zaman sunucu tarafından yeniden atanır;
 böylece bir istemci başkası adına mesaj gönderemez.
 
+| Tür | Yön | Açıklama |
+|---|---|---|
+| `Join` | istemci → sunucu | Kullanıcı adıyla katılma |
+| `Chat` / `Private` | iki yönlü | Herkese açık / özel mesaj |
+| `Typing` | istemci → sunucu → diğerleri | "Yazıyor..." bildirimi (metin içermez) |
+| `System` / `Error` | sunucu → istemci | Bildirim / hata (ad alınmış, flood, atıldınız...) |
+| `UserList` | sunucu → istemci | Çevrimiçi kullanıcılar |
+
+`IsHistory: true` olan mesajlar, yeni katılan kullanıcıya gönderilen sohbet geçmişinden gelir.
+
 ## Ekran Görüntüleri
 ![Sunucu](screenshots/sunucu.png)
 ![İstemciler](screenshots/istemci.png)
 
 ## Bilinen Sınırlamalar / Geliştirme Notları
 - Bağlantı şifrelenmez (TLS yok); yalnızca yerel ağda ders amaçlı kullanım içindir.
-- Tek bir sohbet odası vardır; mesajlar sunucu kapanınca saklanmaz (istemci isterse dosyaya kaydedebilir).
+- Tek bir sohbet odası vardır; sohbet geçmişi sunucunun belleğinde tutulur, sunucu kapanınca silinir
+  (istemci isterse dosyaya kaydedebilir).
 - Özel mesajların içeriği gizlilik için sunucu günlüğüne yazılmaz, sadece kimden kime gittiği yazılır.
 
 ## Geliştiren
